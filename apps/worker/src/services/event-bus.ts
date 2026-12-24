@@ -1,3 +1,4 @@
+import { sendOutboundWebhook } from '../lib/outbound-url.js';
 import { extractFlexAltText } from '../utils/flex-alt-text.js';
 
 /**
@@ -14,6 +15,7 @@ import {
   applyScoring,
   getActiveAutomationsByEvent,
   createAutomationLog,
+  normalizeAutomationAction,
   removeTagFromFriend,
   enrollFriendInScenario,
   jstNow,
@@ -195,7 +197,7 @@ export async function fireOutgoingWebhooks(
           headers['X-Webhook-Signature'] = hexSignature;
         }
 
-        const res = await fetch(wh.url, { method: 'POST', headers, body });
+        const res = await sendOutboundWebhook(wh.url, { method: 'POST', headers, body });
         if (res.ok) {
           delivered += 1;
           if (deliveryScope) {
@@ -272,7 +274,22 @@ async function processAutomations(
 
       const results: Array<{ action: string; success: boolean; error?: string }> = [];
 
-      for (const [actionIndex, action] of actions.entries()) {
+      for (const [actionIndex, storedAction] of (actions as unknown[]).entries()) {
+        // Stored rows may hold the historical flat shape ({ type, tagId }).
+        // An action that cannot be normalized can never succeed, so it is
+        // recorded as a failure here and is not treated as a retryable send.
+        let action: ReturnType<typeof normalizeAutomationAction>;
+        try {
+          action = normalizeAutomationAction(storedAction);
+        } catch (err) {
+          const storedType = (storedAction as { type?: unknown } | null)?.type;
+          results.push({
+            action: typeof storedType === 'string' ? storedType : 'invalid',
+            success: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
         try {
           const sendId = operationId && action.type === 'send_message'
             ? await deriveIdempotentId(operationId, 'event-send', eventType, automation.id, String(actionIndex))
@@ -351,7 +368,7 @@ function matchConditions(
 }
 
 /** アクション実行 */
-async function executeAction(
+export async function executeAction(
   db: D1Database,
   action: { type: string; params: Record<string, string> },
   payload: EventPayload,
@@ -486,7 +503,7 @@ async function executeAction(
     case 'send_webhook': {
       const url = action.params.url;
       if (url) {
-        await fetch(url, {
+        await sendOutboundWebhook(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ friendId, ...payload.eventData }),

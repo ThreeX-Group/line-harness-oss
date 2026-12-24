@@ -1,3 +1,4 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { timingSafeEqualString } from '@line-crm/shared';
 import { handleXGateWebhook } from '../services/x-gate-webhook.js';
 import { Hono } from 'hono';
@@ -20,6 +21,7 @@ import {
   UNATTRIBUTED_ACCOUNT_ID,
 } from '@line-crm/db';
 import type { EntryRoute, Friend, LineAccount } from '@line-crm/db';
+import { applyPendingReferral } from '../services/pending-referral.js';
 import { fireEvent } from '../services/event-bus.js';
 import { matchAndReply } from '../services/auto-reply.js';
 import { buildMessage } from '../services/step-delivery.js';
@@ -31,7 +33,7 @@ import type { HarnessProxyDispatch } from '../services/line-proxy-send.js';
 import { dispatchLineProxyLocally } from '../services/local-line-proxy.js';
 import { ensureSchedulerArmed } from '../durable-objects/tenant-scheduler.js';
 
-const webhook = new Hono<Env>();
+const webhook = createAuthorizedRouter<Env>();
 
 // LINE webhook bodies are small (events array). Cap defends against unauthenticated
 // large-payload DoS before signature verification (#104). 1 MiB leaves room for
@@ -105,6 +107,8 @@ async function ensureFriendFromWebhookUser(
       displayName: profile?.displayName ?? null,
       pictureUrl: profile?.pictureUrl ?? null,
       statusMessage: profile?.statusMessage ?? null,
+      lineAccountId,
+      accountMode: 'rebind',
     });
     console.log(`[webhook] auto-registered existing friend userId=${userId} friendId=${friend.id}`);
   }
@@ -317,7 +321,21 @@ async function handleEvent(
 
     console.log(`[follow] userId=${userId} lineAccountId=${lineAccountId}`);
 
-    // プロフィール取得 & 友だち登録/更新
+    // Create/update the friend and attribute its LINE account in the very
+    // first write. During a follow burst the handler can be cut off right after
+    // this write (the isolate stops mid-waitUntil); a separate
+    // `UPDATE ... line_account_id` afterwards left friends — including rows
+    // /auth/callback created first — with line_account_id NULL, so they fell
+    // out of per-account broadcasts and automations. The profile lookup (an
+    // external API call) therefore runs after the account is attributed.
+    let friend = await upsertFriend(db, {
+      lineUserId: userId,
+      lineAccountId,
+      accountMode: 'rebind',
+    });
+
+    console.log(`[follow] friend.id=${friend.id} friend.line_account_id=${friend.line_account_id}`);
+
     let profile;
     try {
       profile = await lineClient.getProfile(userId);
@@ -327,20 +345,16 @@ async function handleEvent(
 
     console.log(`[follow] profile=${profile?.displayName ?? 'null'}`);
 
-    const friend = await upsertFriend(db, {
-      lineUserId: userId,
-      displayName: profile?.displayName ?? null,
-      pictureUrl: profile?.pictureUrl ?? null,
-      statusMessage: profile?.statusMessage ?? null,
-    });
-
-    console.log(`[follow] friend.id=${friend.id} friend.line_account_id=${(friend as any).line_account_id}`);
-
-    // Set line_account_id for multi-account tracking (always update on follow)
-    if (lineAccountId) {
-      await db.prepare('UPDATE friends SET line_account_id = ?, updated_at = ? WHERE id = ?')
-        .bind(lineAccountId, jstNow(), friend.id).run();
-      console.log(`[follow] line_account_id set to ${lineAccountId} for friend ${friend.id}`);
+    if (profile) {
+      const displayName = profile.displayName ?? null;
+      const pictureUrl = profile.pictureUrl ?? null;
+      const statusMessage = profile.statusMessage ?? null;
+      const now = jstNow();
+      await db
+        .prepare('UPDATE friends SET display_name = ?, picture_url = ?, status_message = ?, updated_at = ? WHERE id = ?')
+        .bind(displayName, pictureUrl, statusMessage, now, friend.id)
+        .run();
+      friend = { ...friend, display_name: displayName, picture_url: pictureUrl, status_message: statusMessage, updated_at: now };
     }
 
     // 新規・再フォローのどちらでも、最初の友だち登録マイルを同じキーで非同期投入する。
@@ -366,6 +380,27 @@ async function handleEvent(
     // account default whenever the webhook wins the race.
     const { getFriendById } = await import('@line-crm/db');
     let friendRefCode = (friend as { ref_code?: string | null }).ref_code ?? null;
+    if (!friendRefCode) {
+      // LIFF path: the referral link was opened BEFORE the friend add, so
+      // /api/liff/link recorded the click as a pending ref_tracking row (no
+      // friends row existed yet). Claim it now — this is the only place a
+      // first-time LIFF friend gets 流入元 (friends.ref_code) and the route tag.
+      try {
+        const pendingRef = await applyPendingReferral(db, {
+          lineUserId: userId,
+          lineAccountId,
+          friendId: friend.id,
+          defaultAccessToken: lineAccessToken,
+          workerUrl,
+        });
+        if (pendingRef) {
+          friendRefCode = pendingRef;
+          console.log('[follow] pending referral applied');
+        }
+      } catch (err) {
+        console.error('[follow] pending referral attribution failed', err);
+      }
+    }
     if (!friendRefCode) {
       for (let attempt = 0; attempt < 5; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -749,3 +784,6 @@ async function handleEvent(
 }
 
 export { webhook };
+
+// Exported for the follow-burst regression test (webhook-follow-account.test.ts).
+export { handleEvent as handleWebhookEventForTest };

@@ -1,7 +1,8 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { Hono } from 'hono';
 import type { Env } from '../index.js';
 
-const openapi = new Hono<Env>();
+const openapi = createAuthorizedRouter<Env>();
 
 const gateHeaders = ['X-Harness-Connection-Id','X-Harness-Event','X-Harness-Delivery-Id','X-Harness-Timestamp','X-Harness-Signature'].map(name=>({name,in:'header',required:true,schema:{type:'string'}}));
 const gateIdentityBody = {required:true,content:{'application/json':{schema:{type:'object',required:['idToken','accessToken'],properties:{idToken:{type:'string'},accessToken:{type:'string'},turnstileToken:{type:'string',description:'Required for initial strict participation'}}}}}};
@@ -672,6 +673,29 @@ const spec = {
           },
         },
         responses: { '200': { description: 'Order updated' } },
+      },
+    },
+    '/api/line-accounts/verify-credentials': {
+      post: {
+        tags: ['LINE Accounts'],
+        summary: '接続前の認証情報チェック（保存しない）',
+        description:
+          '貼り付けたチャネルID・チャネルシークレット・長期チャネルアクセストークンを LINE に当て、どれが違うかを理由コードで返す。何も保存せず、値は応答・ログに出さない。owner 権限が必要。reason: bad_format（形式違い）/ token_invalid（トークン無効）/ secret_mismatch（ID とシークレットの組が違う）/ credentials_mismatch（別チャネルの値が混在）/ network（LINE に届かない）。',
+        requestBody: {
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: { channelId: { type: 'string' }, channelSecret: { type: 'string' }, channelAccessToken: { type: 'string' } },
+                required: ['channelId', 'channelSecret', 'channelAccessToken'],
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: '{ success: true, data: { displayName, basicId, pictureUrl } } または { success: false, reason }' },
+          '400': { description: '{ success: false, reason: "bad_format" }' },
+        },
       },
     },
     '/api/line-accounts/{id}': {

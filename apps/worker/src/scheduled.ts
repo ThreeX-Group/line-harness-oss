@@ -1,3 +1,4 @@
+import { runWithOutboundConfig } from './lib/outbound-url.js';
 import { flushXGateEvents } from './services/x-gate-client.js';
 import { LineClient } from '@line-crm/line-sdk';
 import {
@@ -22,7 +23,7 @@ import { logRetentionDays } from './services/log-retention.js';
 import { sendEventBookingNotification } from './services/event-booking-notifier.js';
 import { sendBookingNotification } from './services/booking-notifier.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
-import { lineProxy } from './routes/line-proxy.js';
+import { dispatchLineProxyLocally } from './services/local-line-proxy.js';
 import type { Env } from './index.js';
 
 /**
@@ -63,7 +64,16 @@ export function isHourlyTick(event: { cron: string; scheduledTime: number }): bo
 // どの文字列を積むかだけで、ジョブ本体のロジックは一切変えていない。
 //
 // 全アカウント分をまとめて1回だけ実行する
-export async function scheduled(
+/** Cron entry point. Outgoing webhook deliveries made from scheduled work obey the same destination policy as requests. */
+export function scheduled(
+  event: ScheduledEvent,
+  env: Env['Bindings'],
+  ctx: ExecutionContext,
+): Promise<void> {
+  return runWithOutboundConfig(env, () => runScheduled(event, env, ctx));
+}
+
+async function runScheduled(
   event: ScheduledEvent,
   env: Env['Bindings'],
   ctx: ExecutionContext,
@@ -74,16 +84,6 @@ export async function scheduled(
     catch { console.warn('[ig-link] cleanup_failed'); }
   }
   await flushXGateEvents(env);
-  // Get all active accounts from DB
-  const dbAccounts = await getLineAccounts(env.DB);
-
-  // Build LineClient map for insight fetching (keyed by account id)
-  const lineClients = new Map<string, LineClient>();
-  for (const account of dbAccounts) {
-    if (account.is_active) {
-      lineClients.set(account.id, new LineClient(account.channel_access_token));
-    }
-  }
   const defaultLineClient = new LineClient(env.LINE_CHANNEL_ACCESS_TOKEN);
 
   // 配信系は1回だけ実行（内部でfriendのline_account_idから正しいlineClientを動的解決）
@@ -162,7 +162,7 @@ export async function scheduled(
       now: new Date(),
       proxyBaseUrl:
         env.WORKER_PUBLIC_URL ?? 'https://your-worker.your-subdomain.workers.dev',
-      proxyDispatch: (request) => Promise.resolve(lineProxy.fetch(request, env, ctx)),
+      proxyDispatch: (request) => dispatchLineProxyLocally(request, env, ctx),
     });
     if (result.sent + result.failed > 0) {
       console.log(`[meet-consultation-reminders] sent=${result.sent} failed=${result.failed}`);
@@ -183,7 +183,7 @@ export async function scheduled(
           env.WORKER_PUBLIC_URL ?? 'https://your-worker.your-subdomain.workers.dev',
         defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN,
         defaultLiffId: liffMatch?.[1] ?? null,
-        proxyDispatch: (request) => Promise.resolve(lineProxy.fetch(request, env, ctx)),
+        proxyDispatch: (request) => dispatchLineProxyLocally(request, env, ctx),
       },
     );
     if (result.sent + result.failed > 0) {
@@ -203,7 +203,7 @@ export async function scheduled(
         env.WORKER_PUBLIC_URL ?? 'https://your-worker.your-subdomain.workers.dev',
       defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN,
       defaultLiffId: liffMatch?.[1] ?? null,
-      proxyDispatch: (request) => Promise.resolve(lineProxy.fetch(request, env, ctx)),
+      proxyDispatch: (request) => dispatchLineProxyLocally(request, env, ctx),
     });
     if (result.sent + result.failed > 0) {
       console.log(`[webinar-followups] sent=${result.sent} failed=${result.failed}`);
@@ -257,6 +257,14 @@ export async function scheduled(
 
   // Fetch broadcast insights (runs daily, self-throttled)
   try {
+    // Read credentials after the refresh earlier in this tick has completed.
+    const dbAccounts = await getLineAccounts(env.DB);
+    const lineClients = new Map<string, LineClient>();
+    for (const account of dbAccounts) {
+      if (account.is_active) {
+        lineClients.set(account.id, new LineClient(account.channel_access_token));
+      }
+    }
     await processInsightFetch(env.DB, lineClients, defaultLineClient);
   } catch (e) {
     console.error('Insight fetch error:', e);
